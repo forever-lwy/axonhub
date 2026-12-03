@@ -1,4 +1,4 @@
-// 职责: 在 Gemini 渠道拒绝历史签名时，准备同模型的工具历史接续。
+// 职责: 在切换 Gemini 后端或上游拒绝签名时，处理发往目标渠道的历史签名。
 // 关联文件:
 //   internal/server/orchestrator/outbound.go
 //   internal/server/orchestrator/orchestrator.go
@@ -35,7 +35,7 @@ func applyGeminiHistorySignatures(p *PersistentOutboundTransformer) pipeline.Mid
 			return req, nil
 		}
 		p.state.RawProviderRequest = req
-		if p.geminiReplay == migrateGeminiHistory || p.geminiFailoverWithoutSameChannelRetry() {
+		if p.geminiReplay == migrateGeminiHistory || p.switchedGeminiBackend() {
 			req.Body, _ = gemini.MigrateHistorySignatures(req.Body, llm.APIFormat(req.APIFormat))
 			p.geminiReplay = migrateGeminiHistory
 		}
@@ -43,29 +43,29 @@ func applyGeminiHistorySignatures(p *PersistentOutboundTransformer) pipeline.Mid
 	})
 }
 
-// With no same-channel retry budget the new backend gets only one request.
-// Migrate on that attempt only for a known Studio/Vertex route change on the
-// same model. Comparing to the original route also covers a second Vertex backup.
-func (p *PersistentOutboundTransformer) geminiFailoverWithoutSameChannelRetry() bool {
-	if p.state.CurrentCandidateIndex == 0 || len(p.state.ChannelModelsCandidates) == 0 {
-		return false
-	}
-	first := p.state.ChannelModelsCandidates[0]
+// Migrate on the first attempt at a different backend, even with a retry budget
+// or a different model alias. Returning to the first Gemini backend reuses the original history.
+func (p *PersistentOutboundTransformer) switchedGeminiBackend() bool {
 	current := p.GetCurrentChannel()
-	if first == nil || first.Channel == nil || first.Channel.Channel == nil || len(first.Models) == 0 ||
-		current == nil || current.Channel == nil || first.Models[0].ActualModel != p.GetCurrentModelID() {
+	if current == nil || current.Channel == nil {
 		return false
 	}
-	limit, overridden := p.SameChannelRetryLimit()
-	if !overridden {
-		limit = p.state.settings().RetryPolicy.MaxSingleChannelRetries
+	for index, previous := range p.state.ChannelModelsCandidates {
+		if index >= p.state.CurrentCandidateIndex {
+			break
+		}
+		if previous == nil || previous.Channel == nil || previous.Channel.Channel == nil {
+			continue
+		}
+		from := previous.Channel.Type
+		if from == channel.TypeGeminiVertex {
+			return isGeminiAPIChannel(current.Type)
+		}
+		if isGeminiAPIChannel(from) {
+			return current.Type == channel.TypeGeminiVertex
+		}
 	}
-	if limit > 0 {
-		return false
-	}
-	from, to := first.Channel.Type, current.Type
-	return (from == channel.TypeGeminiVertex && isGeminiAPIChannel(to)) ||
-		(to == channel.TypeGeminiVertex && isGeminiAPIChannel(from))
+	return false
 }
 
 func isGeminiAPIChannel(kind channel.Type) bool {

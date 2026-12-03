@@ -35,7 +35,7 @@ import (
 )
 
 func TestGeminiSignatureFailover(t *testing.T) {
-	const model = "gemini-4-neon"
+	const model = "gemini-4-carbon"
 	const original = "AQIDBAUG"
 	const migrated = "skip_thought_signature_validator"
 	const toolResponse = `{"candidates":[{"content":{"role":"model","parts":[
@@ -44,7 +44,8 @@ func TestGeminiSignatureFailover(t *testing.T) {
 	const continuedResponse = `{"candidates":[{"content":{"role":"model","parts":[{"text":"continued"}]},"finishReason":"STOP"}]}`
 	const firstUser = `{"role":"user","parts":[{"text":"read both"}]}`
 	const results = `{"role":"user","parts":[{"functionResponse":{"name":"read","response":{"value":"one"}}},{"functionResponse":{"name":"read","response":{"value":"two"}}}]}`
-	const rejection = "Invalid thought signature."
+	const earlierTurn = `{"role":"user","parts":[{"text":"ready?"}]},{"role":"model","parts":[{"text":"ready","thoughtSignature":"BQYHCA=="}]}`
+	const rejection = "Corrupted thought signature."
 	studio, vertex := channel.TypeGemini, channel.TypeGeminiVertex
 	type attempt struct {
 		route, signature string
@@ -52,28 +53,34 @@ func TestGeminiSignatureFailover(t *testing.T) {
 		message          string
 	}
 	offline := attempt{"route0", original, 503, "resource exhausted"}
-	refused := attempt{"route1", original, 400, rejection}
 	fixed := attempt{"route1", migrated, 200, ""}
+	aliases := []string{model, "another-model"}
+	mapped := []string{"gemini-4-carbon-preview"}
 	tests := []struct {
-		name        string
-		routes      []channel.Type
-		retries     int
-		passThrough bool
-		stream      bool
-		alias       bool
-		attempts    []attempt
+		name         string
+		routes       []channel.Type
+		retries      int
+		passThrough  bool
+		stream       bool
+		backupModels []string
+		attempts     []attempt
 	}{
-		{"studio to vertex SSE pass-through", []channel.Type{studio, vertex}, 1, true, true, true, []attempt{offline, refused, fixed}},
-		{"studio first-event timeout to vertex", []channel.Type{studio, vertex}, 1, true, true, false, []attempt{{"route0", original, 0, ""}, refused, fixed}},
-		{"vertex to studio converted", []channel.Type{vertex, studio}, 1, false, false, true, []attempt{offline, refused, fixed}},
-		{"vertex to Gemini OpenAI endpoint", []channel.Type{vertex, channel.TypeGeminiOpenai}, 1, false, false, false, []attempt{offline, refused, fixed}},
-		{"target accepts original", []channel.Type{studio, vertex}, 1, true, false, false, []attempt{offline, {"route1", original, 200, ""}}},
-		{"vertex to vertex", []channel.Type{vertex, vertex}, 0, false, false, false, []attempt{offline, {"route1", original, 200, ""}}},
-		{"one attempt on each vertex backup", []channel.Type{studio, vertex, vertex}, 0, true, false, false, []attempt{offline, {"route1", migrated, 503, "busy"}, {"route2", migrated, 200, ""}}},
-		{"different first route on next turn", []channel.Type{vertex}, 1, false, true, false, []attempt{{"route0", original, 400, "Thought signature is not valid."}, {"route0", migrated, 200, ""}}},
-		{"second rejection restores original for next channel", []channel.Type{studio, vertex, studio}, 2, true, false, false, []attempt{offline, refused, {"route1", migrated, 400, rejection}, {"route2", original, 200, ""}}},
-		{"unrelated bad request", []channel.Type{vertex}, 1, true, false, false, []attempt{{"route0", original, 400, "Invalid function argument."}}},
-		{"disabled same-channel retry", []channel.Type{vertex}, 0, true, false, false, []attempt{{"route0", original, 400, rejection}}},
+		{"studio to vertex SSE pass-through", []channel.Type{studio, vertex}, 1, true, true, aliases, []attempt{offline, fixed}},
+		{"studio first-event timeout to vertex", []channel.Type{studio, vertex}, 1, true, true, nil, []attempt{{"route0", original, 0, ""}, fixed}},
+		{"studio to vertex mapped model without same-channel retry", []channel.Type{studio, vertex}, 0, false, false, mapped, []attempt{{"route0", original, 429, "rate limited"}, fixed}},
+		{"vertex to studio converted", []channel.Type{vertex, studio}, 1, false, false, aliases, []attempt{offline, fixed}},
+		{"vertex to studio SSE pass-through with no same-channel retry", []channel.Type{vertex, studio}, 0, true, true, nil, []attempt{offline, fixed}},
+		{"vertex to Gemini OpenAI endpoint", []channel.Type{vertex, channel.TypeGeminiOpenai}, 1, false, false, nil, []attempt{offline, fixed}},
+		{"vertex to studio then back to vertex", []channel.Type{vertex, studio, vertex}, 1, true, false, nil, []attempt{offline, {"route1", migrated, 400, rejection}, {"route2", original, 200, ""}}},
+		{"studio to studio", []channel.Type{studio, studio}, 1, true, false, nil, []attempt{offline, {"route1", original, 200, ""}}},
+		{"vertex to vertex", []channel.Type{vertex, vertex}, 0, false, false, nil, []attempt{offline, {"route1", original, 200, ""}}},
+		{"unclassified channel before studio to vertex", []channel.Type{channel.TypeOpenai, studio, vertex}, 1, true, false, nil, []attempt{offline, {"route1", original, 429, "rate limited"}, {"route2", migrated, 200, ""}}},
+		{"one attempt on each vertex backup", []channel.Type{studio, vertex, vertex}, 0, true, false, nil, []attempt{offline, {"route1", migrated, 503, "busy"}, {"route2", migrated, 200, ""}}},
+		{"different first route on next turn", []channel.Type{vertex}, 1, false, true, nil, []attempt{{"route0", original, 400, "Thought signature is not valid."}, {"route0", migrated, 200, ""}}},
+		{"studio rejects history on a new request", []channel.Type{studio}, 1, true, false, nil, []attempt{{"route0", original, 400, rejection}, {"route0", migrated, 200, ""}}},
+		{"studio to vertex then back to studio", []channel.Type{studio, vertex, studio}, 2, true, false, nil, []attempt{offline, {"route1", migrated, 400, rejection}, {"route2", original, 200, ""}}},
+		{"unrelated bad request", []channel.Type{vertex}, 1, true, false, nil, []attempt{{"route0", original, 400, "Invalid function argument."}}},
+		{"disabled same-channel retry", []channel.Type{vertex}, 0, true, false, nil, []attempt{{"route0", original, 400, rejection}}},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -110,13 +117,22 @@ func TestGeminiSignatureFailover(t *testing.T) {
 					<-r.Context().Done()
 					return
 				}
+				signaturePath := "contents.3.parts.0.thoughtSignature"
+				if strings.HasSuffix(r.URL.Path, "/chat/completions") {
+					signaturePath = "messages.3.tool_calls.0.extra_content.google.thought_signature"
+				}
+				if step.signature == migrated && gjson.GetBytes(body, signaturePath).Str != migrated {
+					w.WriteHeader(http.StatusBadRequest)
+					fmt.Fprintf(w, `{"error":{"code":400,"status":"INVALID_ARGUMENT","message":%q}}`, rejection)
+					return
+				}
 				if step.status != http.StatusOK {
 					w.WriteHeader(step.status)
 					fmt.Fprintf(w, `{"error":{"code":%d,"message":%q}}`, step.status, step.message)
 					return
 				}
 				if strings.HasSuffix(r.URL.Path, "/chat/completions") {
-					fmt.Fprint(w, `{"id":"ok","model":"gemini-4-neon","choices":[{"index":0,"message":{"role":"assistant","content":"continued"},"finish_reason":"stop"}]}`)
+					fmt.Fprintf(w, `{"id":"ok","model":%q,"choices":[{"index":0,"message":{"role":"assistant","content":"continued"},"finish_reason":"stop"}]}`, model)
 					return
 				}
 				if strings.HasSuffix(r.URL.Path, ":streamGenerateContent") {
@@ -148,8 +164,11 @@ func TestGeminiSignatureFailover(t *testing.T) {
 						settings.MaxSingleChannelRetries = lo.ToPtr(0)
 					}
 					models := []biz.ChannelModelEntry{{ActualModel: model, RequestModel: model}}
-					if i == 1 && tc.alias {
-						models = append(models, biz.ChannelModelEntry{ActualModel: "another-model", RequestModel: model})
+					if i == 1 && len(tc.backupModels) != 0 {
+						models = nil
+						for _, actual := range tc.backupModels {
+							models = append(models, biz.ChannelModelEntry{ActualModel: actual, RequestModel: model})
+						}
 					}
 					state.ChannelModelsCandidates = append(state.ChannelModelsCandidates, &ChannelModelsCandidate{
 						Channel: &biz.Channel{Channel: &ent.Channel{ID: i + 1, Type: kind, Name: name, Settings: settings}, Outbound: out},
@@ -176,13 +195,15 @@ func TestGeminiSignatureFailover(t *testing.T) {
 
 			// Send the model's actual first response back with both parallel tool results.
 			initial := tc.routes[:1]
-			if len(tc.routes) == 1 {
+			if len(tc.routes) == 1 && tc.routes[0] == vertex {
 				initial = []channel.Type{studio}
+			} else if len(tc.routes) == 1 {
+				initial = []channel.Type{vertex}
 			}
 			first, err := run(t.Context(), `{"contents":[`+firstUser+`]}`, "generateContent", initial)
 			require.NoError(t, err)
 			calls := gjson.GetBytes(first.Response.Body, "candidates.0.content").Raw
-			history := `{"contents":[` + firstUser + "," + calls + "," + results + `],"extraField":"keep"}`
+			history := `{"contents":[` + earlierTurn + "," + firstUser + "," + calls + "," + results + `],"extraField":"keep"}`
 			action := "generateContent"
 			if tc.stream {
 				action = "streamGenerateContent"
@@ -206,32 +227,43 @@ func TestGeminiSignatureFailover(t *testing.T) {
 			for _, step := range tc.attempts {
 				got := <-seen
 				require.True(t, strings.HasPrefix(got.path, "/"+step.route+"/"), got.path)
+				wantModel := model
+				if step.route == "route1" && len(tc.backupModels) != 0 {
+					wantModel = tc.backupModels[0]
+				}
 				if strings.HasSuffix(got.path, "/chat/completions") {
-					require.Equal(t, model, gjson.GetBytes(got.body, "model").Str)
-					calls := gjson.GetBytes(got.body, "messages.1.tool_calls").Array()
+					require.Equal(t, wantModel, gjson.GetBytes(got.body, "model").Str)
+					calls := gjson.GetBytes(got.body, "messages.3.tool_calls").Array()
 					require.Len(t, calls, 2)
 					require.Equal(t, step.signature, calls[0].Get("extra_content.google.thought_signature").Str)
 					require.False(t, calls[1].Get("extra_content.google.thought_signature").Exists())
 					for i, value := range []string{"one", "two"} {
-						tool := gjson.GetBytes(got.body, fmt.Sprintf("messages.%d", i+2))
+						tool := gjson.GetBytes(got.body, fmt.Sprintf("messages.%d", i+4))
 						require.Equal(t, calls[i].Get("id").Str, tool.Get("tool_call_id").Str)
 						require.JSONEq(t, fmt.Sprintf(`{"value":%q}`, value), tool.Get("content").Str)
 					}
 					continue
 				}
-				require.True(t, strings.HasSuffix(got.path, "/models/"+model+":"+action), got.path)
-				require.Equal(t, step.signature, gjson.GetBytes(got.body, "contents.1.parts.0.thoughtSignature").Str)
-				require.False(t, gjson.GetBytes(got.body, "contents.1.parts.1.thoughtSignature").Exists())
-				require.Equal(t, "1", gjson.GetBytes(got.body, "contents.1.parts.0.functionCall.args.n").Raw)
-				require.Equal(t, "2", gjson.GetBytes(got.body, "contents.1.parts.1.functionCall.args.n").Raw)
-				parts := gjson.GetBytes(got.body, "contents.2.parts").Array()
+				require.True(t, strings.HasSuffix(got.path, "/models/"+wantModel+":"+action), got.path)
+				previousReply := gjson.GetBytes(got.body, "contents.1.parts.0")
+				require.Equal(t, "ready", previousReply.Get("text").Str)
+				if step.signature == migrated {
+					require.False(t, previousReply.Get("thoughtSignature").Exists())
+				} else {
+					require.Equal(t, "BQYHCA==", previousReply.Get("thoughtSignature").Str)
+				}
+				require.Equal(t, step.signature, gjson.GetBytes(got.body, "contents.3.parts.0.thoughtSignature").Str)
+				require.False(t, gjson.GetBytes(got.body, "contents.3.parts.1.thoughtSignature").Exists())
+				require.Equal(t, "1", gjson.GetBytes(got.body, "contents.3.parts.0.functionCall.args.n").Raw)
+				require.Equal(t, "2", gjson.GetBytes(got.body, "contents.3.parts.1.functionCall.args.n").Raw)
+				parts := gjson.GetBytes(got.body, "contents.4.parts").Array()
 				require.Len(t, parts, 2)
 				for i, value := range []string{"one", "two"} {
 					response := parts[i].Get("functionResponse")
 					require.Equal(t, "read", response.Get("name").Str)
 					require.Equal(t, value, response.Get("response.value").Str)
 					if !tc.passThrough {
-						callID := gjson.GetBytes(got.body, fmt.Sprintf("contents.1.parts.%d.functionCall.id", i))
+						callID := gjson.GetBytes(got.body, fmt.Sprintf("contents.3.parts.%d.functionCall.id", i))
 						require.Equal(t, callID.Str, response.Get("id").Str)
 					}
 				}
