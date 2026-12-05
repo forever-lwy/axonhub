@@ -1,5 +1,6 @@
 // 职责: 在切换 Gemini 后端或上游拒绝签名时，处理发往目标渠道的历史签名。
 // 关联文件:
+//   internal/server/orchestrator/gemini_signature_origin.go
 //   internal/server/orchestrator/outbound.go
 //   internal/server/orchestrator/orchestrator.go
 //   llm/transformer/gemini/history_signature.go
@@ -29,43 +30,56 @@ const (
 	migrateGeminiHistory
 )
 
-func applyGeminiHistorySignatures(p *PersistentOutboundTransformer) pipeline.Middleware {
+func applyGeminiHistorySignatures(p *PersistentOutboundTransformer, origins *geminiSignatureOrigins) pipeline.Middleware {
+	var first geminiTarget
 	return pipeline.OnRawRequest("gemini_history_signatures", func(_ context.Context, req *httpclient.Request) (*httpclient.Request, error) {
-		if !p.isGeminiHistoryRequest(req) {
+		p.geminiAttempt = geminiSignatureAttempt{}
+		ch := p.GetCurrentChannel()
+		if ch == nil || ch.Channel == nil || !p.isGeminiHistoryRequest(req) {
 			return req, nil
 		}
 		p.state.RawProviderRequest = req
-		if p.geminiReplay == migrateGeminiHistory || p.switchedGeminiBackend() {
-			req.Body, _ = gemini.MigrateHistorySignatures(req.Body, llm.APIFormat(req.APIFormat))
-			p.geminiReplay = migrateGeminiHistory
+		attempt := p.signatureAttempt(req, origins)
+		p.geminiAttempt = attempt
+		switched := attempt.target != first
+		if first == (geminiTarget{}) {
+			first = attempt.target
+			switched = p.state.CurrentCandidateIndex > 0 || p.state.CurrentModelIndex > 0
 		}
+		// Imported history has no source metadata. Keep it when a rejection can be
+		// repaired. With a single attempt, use the documented import format up front.
+		policy := p.state.settings().RetryPolicy
+		limit, override := p.SameChannelRetryLimit()
+		if !override {
+			limit = policy.MaxSingleChannelRetries
+		}
+		repair := p.geminiReplay == migrateGeminiHistory
+		migrateUnknown := repair || switched || !policy.Enabled || limit <= 0
+		req.Body, _ = gemini.MigrateHistorySignaturesIf(req.Body, attempt.format, func(signature string) bool {
+			return (repair && p.geminiRepairAll) || attempt.needsMigration(signature, migrateUnknown)
+		})
 		return req, nil
 	})
 }
 
-// Migrate on the first attempt at a different backend, even with a retry budget
-// or a different model alias. Returning to the first Gemini backend reuses the original history.
-func (p *PersistentOutboundTransformer) switchedGeminiBackend() bool {
-	current := p.GetCurrentChannel()
-	if current == nil || current.Channel == nil {
+func (p *PersistentOutboundTransformer) prepareGeminiSignatureRepair(req *httpclient.Request) bool {
+	if p.geminiReplay == migrateGeminiHistory {
 		return false
 	}
-	for index, previous := range p.state.ChannelModelsCandidates {
-		if index >= p.state.CurrentCandidateIndex {
-			break
-		}
-		if previous == nil || previous.Channel == nil || previous.Channel.Channel == nil {
-			continue
-		}
-		from := previous.Channel.Type
-		if from == channel.TypeGeminiVertex {
-			return isGeminiAPIChannel(current.Type)
-		}
-		if isGeminiAPIChannel(from) {
-			return current.Type == channel.TypeGeminiVertex
-		}
+	format := llm.APIFormat(req.APIFormat)
+	// A rejected old/imported turn does not invalidate a later signature from this target.
+	_, changed := gemini.MigrateHistorySignaturesIf(req.Body, format, func(sig string) bool {
+		return p.geminiAttempt.needsMigration(sig, true)
+	})
+	p.geminiRepairAll = !changed
+	if !changed {
+		// Even a previously observed signature can be rejected, e.g. after key rotation.
+		_, changed = gemini.MigrateHistorySignatures(req.Body, format)
 	}
-	return false
+	if changed {
+		p.geminiReplay = retryGeminiHistory
+	}
+	return changed
 }
 
 func isGeminiAPIChannel(kind channel.Type) bool {

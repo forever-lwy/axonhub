@@ -27,7 +27,7 @@ func TestMigrateHistorySignatures(t *testing.T) {
 				{"functionCall":{"name":"read","args":{"n":2}},"thoughtSignature":"second"},
 				{"fileData":{"fileUri":"file"},"thoughtSignature":"media"}
 			]},
-			{"role":"user","parts":[{"functionResponse":{"name":"read","response":{"thoughtSignature":"output"}}}]},
+			{"role":"user","parts":[{"functionResponse":{"name":"read","response":{"thoughtSignature":"output"}},"thought_signature":"foreign-result-part"}]},
 			{"role":"model","parts":[{"functionCall":{"name":"next","id":"call-3"}},{"text":"","thoughtSignature":"trailer"}]}
 		]
 	}`
@@ -113,4 +113,43 @@ func TestMigrateGeminiOpenAIHistory(t *testing.T) {
 	again, changed := MigrateHistorySignatures(body, llm.APIFormatOpenAIChatCompletion)
 	require.False(t, changed)
 	require.Equal(t, body, again)
+}
+
+func TestSelectivelyMigrateGeminiParts(t *testing.T) {
+	const input = `{"contents":[{"role":"model","parts":[
+		{"thought":true,"text":"","thoughtSignature":"foreign"},
+		{"text":"keep me","thought_signature":"local"},
+		{"functionCall":{"name":"one","args":{"thoughtSignature":"argument"}},"thoughtSignature":"foreign"},
+		{"functionCall":{"name":"two"}}
+	]}]}`
+	foreign := func(signature string) bool { return signature == "foreign" }
+	body, changed := MigrateHistorySignaturesIf([]byte(input), llm.APIFormatGeminiContents, foreign)
+	require.True(t, changed)
+	require.JSONEq(t, `{"contents":[{"role":"model","parts":[
+		{"text":"keep me","thought_signature":"local"},
+		{"functionCall":{"name":"one","args":{"thoughtSignature":"argument"}},"thoughtSignature":"skip_thought_signature_validator"},
+		{"functionCall":{"name":"two"}}
+	]}]}`, string(body))
+	second, changed := MigrateHistorySignaturesIf(body, llm.APIFormatGeminiContents, foreign)
+	require.False(t, changed)
+	require.Equal(t, body, second)
+}
+
+func TestVisitResponseSignatures(t *testing.T) {
+	for _, tc := range []struct {
+		format llm.APIFormat
+		body   string
+		want   []string
+	}{
+		{llm.APIFormatGeminiContents, `{"candidates":[{"content":{"parts":[
+			{"text":"answer","thoughtSignature":"text"},
+			{"text":"","thought_signature":"trailer"}
+		]}},{"content":{"parts":[{"functionCall":{"args":{"thoughtSignature":"user data"}},"thoughtSignature":"call"}]}}]}`, []string{"text", "trailer", "call"}},
+		{llm.APIFormatOpenAIChatCompletion, `{"choices":[{"delta":{"tool_calls":[{"extra_content":{"google":{"thought_signature":"streamed"}}}]}},{"message":{"tool_calls":[{"extra_fields":{"extra_content":{"google":{"thought_signature":"wrapped"}}}}]}}]}`, []string{"streamed", "wrapped"}},
+		{llm.APIFormatGeminiContents, `{"candidates":[{"content":{"parts":[{"thoughtSignature":"skip_thought_signature_validator"},{"thoughtSignature":"context_engineering_is_the_way_to_go"}]}}]}`, nil},
+	} {
+		var got []string
+		VisitResponseSignatures([]byte(tc.body), tc.format, func(s string) { got = append(got, s) })
+		require.Equal(t, tc.want, got)
+	}
 }

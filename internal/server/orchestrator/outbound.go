@@ -24,7 +24,6 @@ import (
 	"github.com/looplj/axonhub/llm/pipeline"
 	"github.com/looplj/axonhub/llm/streams"
 	"github.com/looplj/axonhub/llm/transformer"
-	"github.com/looplj/axonhub/llm/transformer/gemini"
 	"github.com/looplj/axonhub/llm/transformer/shared"
 )
 
@@ -573,6 +572,8 @@ type PersistentOutboundTransformer struct {
 	state                         *PersistenceState
 	outboundLlmRequestMiddlewares []pipeline.OutboundLlmRequestMiddleware
 	geminiReplay                  geminiSignatureReplay
+	geminiRepairAll               bool
+	geminiAttempt                 geminiSignatureAttempt
 }
 
 func shouldForceStreamingForCandidate(candidate *ChannelModelsCandidate, req *llm.Request) bool {
@@ -834,10 +835,22 @@ func containsResponseCustomToolMessages(messages []llm.Message) bool {
 }
 
 func (p *PersistentOutboundTransformer) TransformResponse(ctx context.Context, response *httpclient.Response) (*llm.Response, error) {
-	return p.wrapped.TransformResponse(ctx, response)
+	result, err := p.wrapped.TransformResponse(ctx, response)
+	if err == nil && response != nil {
+		p.geminiAttempt.remember(response.Body)
+	}
+	return result, err
 }
 
 func (p *PersistentOutboundTransformer) TransformStream(ctx context.Context, req *httpclient.Request, stream streams.Stream[*httpclient.StreamEvent]) (streams.Stream[*llm.Response], error) {
+	if attempt := p.geminiAttempt; attempt.origins != nil {
+		stream = streams.Map(stream, func(event *httpclient.StreamEvent) *httpclient.StreamEvent {
+			if event != nil {
+				attempt.remember(event.Data)
+			}
+			return event
+		})
+	}
 	persistentStream := NewOutboundPersistentStream(
 		ctx,
 		stream,
@@ -1042,11 +1055,8 @@ func (p *PersistentOutboundTransformer) CanRetry(err error) bool {
 	}
 
 	if req := p.state.RawProviderRequest; p.isGeminiHistoryRequest(req) && isGeminiSignatureRejection(err) {
-		if p.geminiReplay != migrateGeminiHistory {
-			if _, changed := gemini.MigrateHistorySignatures(req.Body, llm.APIFormat(req.APIFormat)); changed {
-				p.geminiReplay = retryGeminiHistory
-				return true
-			}
+		if p.prepareGeminiSignatureRepair(req) {
+			return true
 		}
 		// A second identical validation failure can only benefit from a new target.
 		return p.state.CurrentModelIndex+1 < len(p.state.CurrentCandidate.Models)

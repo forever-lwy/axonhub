@@ -310,6 +310,12 @@ func (t *OutboundTransformer) TransformResponse(ctx context.Context, httpResp *h
 	if err := json.Unmarshal(httpResp.Body, &geminiResp); err != nil {
 		return nil, fmt.Errorf("failed to unmarshal gemini response: %w", err)
 	}
+	// A proxy may commit HTTP 200 for keepalive before the upstream returns an error.
+	if len(geminiResp.Candidates) == 0 {
+		if respErr := parseGeminiResponseError(httpResp.Body); respErr != nil {
+			return nil, respErr
+		}
+	}
 
 	// Convert to unified response (non-streaming)
 	return convertGeminiToLLMResponse(&geminiResp, false), nil

@@ -65,7 +65,7 @@ func (t *OutboundTransformer) transformStreamChunkWithState(
 	// Gemini may report a mid-stream failure as a {"error":{...}} chunk instead of
 	// closing the HTTP stream with a non-2xx status. Surface it as an error rather
 	// than converting it to an empty response chunk.
-	if respErr := parseStreamErrorChunk(event.Data); respErr != nil {
+	if respErr := parseGeminiResponseError(event.Data); respErr != nil {
 		return nil, respErr
 	}
 
@@ -104,9 +104,9 @@ func (t *OutboundTransformer) transformStreamChunkWithState(
 	return llmResp, nil
 }
 
-// parseStreamErrorChunk returns a ResponseError when the chunk is a Gemini error
+// parseGeminiResponseError returns a ResponseError when the body is a Gemini error
 // payload ({"error":{"code":...,"message":...,"status":...}}), and nil otherwise.
-func parseStreamErrorChunk(data []byte) *llm.ResponseError {
+func parseGeminiResponseError(data []byte) *llm.ResponseError {
 	var chunk GeminiError
 	if err := json.Unmarshal(data, &chunk); err != nil {
 		return nil
