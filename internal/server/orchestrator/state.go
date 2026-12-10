@@ -110,6 +110,11 @@ type PersistenceState struct {
 	// PassThroughApplied records whether the inbound request body was substituted during pass-through.
 	PassThroughApplied bool
 
+	// SkipRequestBodyPassThrough is set when a channel transform option rewrote the
+	// outbound request messages (e.g. historical image pruning), preventing raw body
+	// pass-through from restoring the unpruned inbound payload.
+	SkipRequestBodyPassThrough bool
+
 	// PluginOverloaded is set when an onAttempt hook cannot borrow a runtime.
 	// HasMoreChannels returns false while it is set, so the pipeline does not switch channels.
 	PluginOverloaded bool

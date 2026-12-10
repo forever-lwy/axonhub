@@ -22,6 +22,7 @@ import (
 	"github.com/looplj/axonhub/llm/oauth"
 	"github.com/looplj/axonhub/llm/transformer/cline"
 	"github.com/looplj/axonhub/llm/transformer/gemini/vertex"
+	mistralvibe "github.com/looplj/axonhub/llm/transformer/mistral/vibe"
 	"github.com/looplj/axonhub/llm/transformer/openai/codex"
 	"github.com/looplj/axonhub/llm/transformer/openai/copilot"
 	openairt "github.com/looplj/axonhub/llm/transformer/openai/realtime"
@@ -957,8 +958,8 @@ func (f *ModelFetcher) prepareModelsEndpointWithVertexBinding(channelType channe
 
 		return baseURL + "/v1/models", headers
 	case channelType.IsGemini():
-		if strings.Contains(baseURL, "/v1") {
-			return baseURL + "/models", headers
+		if useRawURL || strings.Contains(baseURL, "/v1") {
+			return strings.TrimRight(baseURL, "/") + "/models", headers
 		}
 
 		return baseURL + "/v1beta/models", headers
@@ -970,6 +971,9 @@ func (f *ModelFetcher) prepareModelsEndpointWithVertexBinding(channelType channe
 		// Return empty URL to indicate no direct model API - use fetchCopilotModels instead
 		return "", headers
 	default:
+		if channelType == channel.TypeMistralVibe {
+			headers.Set("User-Agent", mistralvibe.DefaultUserAgent)
+		}
 		if useRawURL {
 			return baseURL + "/models", headers
 		}
