@@ -56,6 +56,9 @@ type PersistenceState struct {
 	// ExecutionHeaders holds the upstream response headers of the latest execution
 	// until that execution's terminal update writes them.
 	ExecutionHeaders *executionHeaderObserver
+	// StreamResponseHeaders forwards successful stream metadata before first
+	// content and prevents retries once downstream headers select an attempt.
+	StreamResponseHeaders *StreamResponseHeaders
 
 	// ChannelModelsCandidates is the primary state for channel selection
 	ChannelModelsCandidates []*ChannelModelsCandidate

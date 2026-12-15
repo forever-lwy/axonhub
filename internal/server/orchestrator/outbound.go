@@ -571,6 +571,9 @@ type PersistentOutboundTransformer struct {
 	wrapped                       transformer.Outbound
 	state                         *PersistenceState
 	outboundLlmRequestMiddlewares []pipeline.OutboundLlmRequestMiddleware
+	geminiReplay                  geminiSignatureReplay
+	geminiRepairAll               bool
+	geminiAttempt                 geminiSignatureAttempt
 }
 
 func shouldForceStreamingForCandidate(candidate *ChannelModelsCandidate, req *llm.Request) bool {
@@ -834,10 +837,22 @@ func containsResponseCustomToolMessages(messages []llm.Message) bool {
 }
 
 func (p *PersistentOutboundTransformer) TransformResponse(ctx context.Context, response *httpclient.Response) (*llm.Response, error) {
-	return p.wrapped.TransformResponse(ctx, response)
+	result, err := p.wrapped.TransformResponse(ctx, response)
+	if err == nil && response != nil {
+		p.geminiAttempt.remember(response.Body)
+	}
+	return result, err
 }
 
 func (p *PersistentOutboundTransformer) TransformStream(ctx context.Context, req *httpclient.Request, stream streams.Stream[*httpclient.StreamEvent]) (streams.Stream[*llm.Response], error) {
+	if attempt := p.geminiAttempt; attempt.origins != nil {
+		stream = streams.Map(stream, func(event *httpclient.StreamEvent) *httpclient.StreamEvent {
+			if event != nil {
+				attempt.remember(event.Data)
+			}
+			return event
+		})
+	}
 	persistentStream := NewOutboundPersistentStream(
 		ctx,
 		stream,
@@ -949,6 +964,9 @@ func (p *PersistentOutboundTransformer) GetRequestedModel() string {
 // HasMoreChannels returns true if there are more candidates available for retry.
 // It implements the pipeline.Retryable interface.
 func (p *PersistentOutboundTransformer) HasMoreChannels() bool {
+	if !p.state.StreamResponseHeaders.retryAllowed() {
+		return false
+	}
 	if p.state.PluginOverloaded {
 		return false
 	}
@@ -967,6 +985,9 @@ func (p *PersistentOutboundTransformer) resetPassThroughStreamState() {
 // NextChannel moves to the next available candidate for retry.
 // It implements the pipeline.Retryable interface.
 func (p *PersistentOutboundTransformer) NextChannel(ctx context.Context) error {
+	if err := p.state.StreamResponseHeaders.discardAttempt(); err != nil {
+		return err
+	}
 	if lifecycleOwner := streamLifecycleFromContext(ctx); lifecycleOwner != nil {
 		lifecycleOwner.closeAttempt()
 	}
@@ -994,6 +1015,7 @@ func (p *PersistentOutboundTransformer) NextChannel(ctx context.Context) error {
 	p.state.StreamCompleted = false
 	p.state.OutboundStreamTerminal = streamTerminalNone
 	p.state.CleanEOFCompletionEvidence = false
+	p.geminiReplay = keepGeminiHistory
 	p.trackCurrentChannelSelection()
 	p.refreshCandidateAPIFormat(ctx, candidate, p.state.CurrentModelIndex, p.state.LlmRequest)
 	p.wrapped = selectOutboundForCandidate(candidate)
@@ -1017,6 +1039,9 @@ func (p *PersistentOutboundTransformer) NextChannel(ctx context.Context) error {
 // It implements the pipeline.ChannelRetryable interface, it just check the error is retryable, the
 // pipeline will ensure the maxSameChannelRetries is not exceeded.
 func (p *PersistentOutboundTransformer) CanRetry(err error) bool {
+	if !p.state.StreamResponseHeaders.retryAllowed() {
+		return false
+	}
 	if p.state.CurrentCandidate == nil {
 		return false
 	}
@@ -1030,6 +1055,14 @@ func (p *PersistentOutboundTransformer) CanRetry(err error) bool {
 	// queue/RPM rejections can still move to the next channel.
 	if isLocalAdmissionError(err) {
 		return false
+	}
+
+	if req := p.state.RawProviderRequest; p.isGeminiHistoryRequest(req) && isGeminiSignatureRejection(err) {
+		if p.prepareGeminiSignatureRepair(req) {
+			return true
+		}
+		// A second identical validation failure can only benefit from a new target.
+		return p.state.CurrentModelIndex+1 < len(p.state.CurrentCandidate.Models)
 	}
 
 	// Empty response detection: allow same-channel retry so the pipeline can
@@ -1102,6 +1135,9 @@ func (p *PersistentOutboundTransformer) CanRetry(err error) bool {
 // This will reset the request execution for the same channel, so that the same request can be retried.
 // It will try the next model in the same channel if available.
 func (p *PersistentOutboundTransformer) PrepareForRetry(ctx context.Context) error {
+	if err := p.state.StreamResponseHeaders.discardAttempt(); err != nil {
+		return err
+	}
 	if lifecycleOwner := streamLifecycleFromContext(ctx); lifecycleOwner != nil {
 		lifecycleOwner.closeAttempt()
 	}
@@ -1126,10 +1162,17 @@ func (p *PersistentOutboundTransformer) PrepareForRetry(ctx context.Context) err
 
 	p.resetPassThroughStreamState()
 
+	if p.geminiReplay == retryGeminiHistory {
+		p.geminiReplay = migrateGeminiHistory
+		p.trackCurrentChannelSelection()
+		return nil
+	}
+
 	// If there's another model in the list, advance to it.
 	if p.state.CurrentModelIndex+1 < len(candidate.Models) {
 		// Increase the model index to the next model.
 		p.state.CurrentModelIndex++
+		p.geminiReplay = keepGeminiHistory
 		p.refreshCandidateAPIFormat(ctx, candidate, p.state.CurrentModelIndex, p.state.LlmRequest)
 		p.wrapped = selectOutboundForCandidate(candidate)
 		p.trackCurrentChannelSelection()

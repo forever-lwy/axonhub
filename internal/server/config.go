@@ -106,6 +106,9 @@ type Config struct {
 	// Zero disables the stream idle deadline.
 	LLMStreamIdleTimeout time.Duration `conf:"llm_stream_idle_timeout" yaml:"llm_stream_idle_timeout" json:"llm_stream_idle_timeout"`
 
+	// MaxRequestBodySize limits both wire and decoded LLM HTTP request bodies.
+	MaxRequestBodySize MemorySize `conf:"max_request_body_size" yaml:"max_request_body_size" json:"max_request_body_size"`
+
 	Realtime realtime.Config `conf:"realtime" yaml:"realtime" json:"realtime"`
 
 	Safeguards safeguards.Config `conf:"safeguards" yaml:"safeguards" json:"safeguards"`
