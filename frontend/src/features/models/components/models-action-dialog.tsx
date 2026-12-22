@@ -6,6 +6,7 @@ import { toc } from '@lobehub/icons';
 import { CalendarIcon } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { cn } from '@/lib/utils';
+import { parseCalendarDate } from '@/utils/date-only';
 import { formatNumber } from '@/utils/format-number';
 import { Button } from '@/components/ui/button';
 import { Calendar } from '@/components/ui/calendar';
@@ -769,11 +770,7 @@ export function ModelsActionDialog() {
                                     variant='outline'
                                     className={cn('w-full pl-3 text-left font-normal', !field.value && 'text-muted-foreground')}
                                   >
-                                    {field.value ? (
-                                      format(new Date(field.value.length === 7 ? `${field.value}-01` : field.value), 'yyyy-MM-dd')
-                                    ) : (
-                                      <span>Pick a date</span>
-                                    )}
+                                    {field.value ? format(parseCalendarDate(field.value), 'yyyy-MM-dd') : <span>Pick a date</span>}
                                     <CalendarIcon className='ml-auto h-4 w-4 opacity-50' />
                                   </Button>
                                 </FormControl>
@@ -781,9 +778,7 @@ export function ModelsActionDialog() {
                               <PopoverContent className='w-auto p-0' align='start'>
                                 <Calendar
                                   mode='single'
-                                  selected={
-                                    field.value ? new Date(field.value.length === 7 ? `${field.value}-01` : field.value) : undefined
-                                  }
+                                  selected={field.value ? parseCalendarDate(field.value) : undefined}
                                   onSelect={(date) => field.onChange(date ? format(date, 'yyyy-MM-dd') : undefined)}
                                   initialFocus
                                 />
@@ -806,7 +801,7 @@ export function ModelsActionDialog() {
                                     variant='outline'
                                     className={cn('w-full pl-3 text-left font-normal', !field.value && 'text-muted-foreground')}
                                   >
-                                    {field.value ? format(new Date(field.value), 'yyyy-MM-dd') : <span>Pick a date</span>}
+                                    {field.value ? format(parseCalendarDate(field.value), 'yyyy-MM-dd') : <span>Pick a date</span>}
                                     <CalendarIcon className='ml-auto h-4 w-4 opacity-50' />
                                   </Button>
                                 </FormControl>
@@ -814,7 +809,7 @@ export function ModelsActionDialog() {
                               <PopoverContent className='w-auto p-0' align='start'>
                                 <Calendar
                                   mode='single'
-                                  selected={field.value ? new Date(field.value) : undefined}
+                                  selected={field.value ? parseCalendarDate(field.value) : undefined}
                                   onSelect={(date) => field.onChange(date ? format(date, 'yyyy-MM-dd') : undefined)}
                                   initialFocus
                                 />
@@ -837,7 +832,7 @@ export function ModelsActionDialog() {
                                     variant='outline'
                                     className={cn('w-full pl-3 text-left font-normal', !field.value && 'text-muted-foreground')}
                                   >
-                                    {field.value ? format(new Date(field.value), 'yyyy-MM-dd') : <span>Pick a date</span>}
+                                    {field.value ? format(parseCalendarDate(field.value), 'yyyy-MM-dd') : <span>Pick a date</span>}
                                     <CalendarIcon className='ml-auto h-4 w-4 opacity-50' />
                                   </Button>
                                 </FormControl>
@@ -845,7 +840,7 @@ export function ModelsActionDialog() {
                               <PopoverContent className='w-auto p-0' align='start'>
                                 <Calendar
                                   mode='single'
-                                  selected={field.value ? new Date(field.value) : undefined}
+                                  selected={field.value ? parseCalendarDate(field.value) : undefined}
                                   onSelect={(date) => field.onChange(date ? format(date, 'yyyy-MM-dd') : undefined)}
                                   initialFocus
                                 />
